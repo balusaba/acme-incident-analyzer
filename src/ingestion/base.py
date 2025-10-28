@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Protocol
 
 import requests
 
-DEFAULT_UA = "kubiya-incident-analyzer/1.0"
+DEFAULT_UA = "acme-incident-analyzer/1.0"
 
 
 @dataclass

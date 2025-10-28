@@ -25,7 +25,7 @@ from src.report.report import write_reports
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for the analyzer."""
     p = argparse.ArgumentParser(
-        description="Kubiya Incident Analyzer CLI (hybrid correlation + LLM synthesis)"
+        description="acme Incident Analyzer CLI (hybrid correlation + LLM synthesis)"
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 

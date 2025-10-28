@@ -13,7 +13,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 import uvicorn
 
-app = FastAPI(title="Kubiya Mock Signals")
+app = FastAPI(title="acme Mock Signals")
 
 # ---- Config ----
 EVENT_RATE_PER_SEC = int(os.getenv("EVENT_RATE_PER_SEC", "12"))

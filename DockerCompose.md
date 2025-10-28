@@ -102,7 +102,7 @@ rm -rf runs/
     OUTDIR=./runs docker compose up --build
     ```
 
--   **`dependency failed to start: container kubiya-mocks is unhealthy`**
+-   **`dependency failed to start: container acme-mocks is unhealthy`**
     Ensure mocks healthcheck passes. Wait a few seconds; check logs:
 
     ```bash

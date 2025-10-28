@@ -1,5 +1,5 @@
 """
-Top-level package namespace for the Kubiya Incident Analyzer.
+Top-level package namespace for the acme Incident Analyzer.
 
 Exposes the primary public API so callers can do:
     from src import IncidentAnalyzer, make_provider, write_reports, __version__

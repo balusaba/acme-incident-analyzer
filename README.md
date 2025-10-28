@@ -1,4 +1,4 @@
-# Kubiya Incident Analyzer (CLI)
+# acme Incident Analyzer (CLI)
 
 An auditable, cost-aware, **hybrid** incident analyzer for EKS-style FinServ stacks.
 

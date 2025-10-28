@@ -1,4 +1,4 @@
-# Kubiya Incident Analyzer — Terraform demo
+# acme Incident Analyzer — Terraform demo
 # Purpose: create a private S3 bucket for artifacts with safe defaults.
 # Scope: minimal and secure-by-default; no KMS to keep complexity/cost low.
 # Assumptions:
@@ -55,7 +55,7 @@ variable "region" {
 variable "project" {
   type        = string
   description = "Project prefix for resource naming."
-  default     = "kubiya-incident-analyzer"
+  default     = "acme-incident-analyzer"
 }
 
 variable "env" {
@@ -67,7 +67,7 @@ variable "env" {
 variable "owner" {
   type        = string
   description = "Owner tag for traceability."
-  default     = "kubiya-fde"
+  default     = "acme-fde"
 }
 
 variable "force_destroy" {

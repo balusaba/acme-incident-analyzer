@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: mock_services/Dockerfile
-    container_name: kubiya-mocks
+    container_name: acme-mocks
     ports:
       - "8000:8000"
     environment:
@@ -23,7 +23,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: kubiya-analyzer
+    container_name: acme-analyzer
     depends_on:
       mocks:
         condition: service_healthy

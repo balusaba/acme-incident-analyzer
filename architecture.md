@@ -158,7 +158,7 @@ metrics:   [{ service|name: str, timestamp: ISO8601, value: float, ... }]
 
     -   TLS verify **on** by default, configurable.
     -   Timeouts, retries with **jittered exponential backoff**.
-    -   Explicit `User-Agent` (`kubiya-incident-analyzer/1.0`).
+    -   Explicit `User-Agent` (`acme-incident-analyzer/1.0`).
 
 -   **Least privilege**:
 

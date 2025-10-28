@@ -127,7 +127,7 @@ flowchart TB
 
 ### What this file is + relations to other files
 
--   **What:** A Mermaid diagram showing the complete architecture and execution path of the Kubiya Incident Analyzer.
+-   **What:** A Mermaid diagram showing the complete architecture and execution path of the acme Incident Analyzer.
 -   **How it relates:**
 
     -   **Ingestion:** `file_adapter.py`, `splunk_adapter.py`, `k8s_adapter.py`
