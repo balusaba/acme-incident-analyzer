@@ -1,4 +1,3 @@
-
 # Kubiya Incident Analyzer — Terraform demo
 # Purpose: create a private S3 bucket for artifacts with safe defaults.
 # Scope: minimal and secure-by-default; no KMS to keep complexity/cost low.
@@ -10,15 +9,15 @@
 #   - Public access is fully blocked.
 #   - SSE-S3 is enabled (AES256) to avoid extra KMS setup.
 #   - Versioning is enabled for simple rollback of uploaded artifacts.
+#   - TLS-only access enforced via bucket policy.
 
 terraform {
   required_version = ">= 1.5.0"
 
   required_providers {
     aws = {
-      source = "hashicorp/aws"
-      # I pin to a safe range while allowing patch/minor updates.
-      version = ">= 5.0, < 6.0"
+      source  = "hashicorp/aws"
+      version = ">= 5.0, < 6.0" # pin to a safe range while allowing patch/minor updates
     }
     random = {
       source  = "hashicorp/random"
@@ -32,7 +31,7 @@ terraform {
 provider "aws" {
   region = var.region
 
-  # Optional default tags help me trace resources from CI/runs.
+  # Optional default tags help trace resources from CI/runs.
   default_tags {
     tags = {
       Project     = var.project
@@ -71,6 +70,12 @@ variable "owner" {
   default     = "kubiya-fde"
 }
 
+variable "force_destroy" {
+  type        = bool
+  description = "Allow deleting non-empty bucket on destroy (demo safety: defaults to false)."
+  default     = false
+}
+
 # Randomized suffix for global uniqueness
 
 resource "random_id" "suffix" {
@@ -79,6 +84,11 @@ resource "random_id" "suffix" {
 
 # S3 bucket for artifacts (private, SSE, versioned)
 
+resource "aws_s3_bucket" "artifacts" {
+  bucket        = "${var.project}-artifacts-${random_id.suffix.hex}"
+  force_destroy = var.force_destroy
+}
+
 # Ownership controls (modern S3 best-practice)
 resource "aws_s3_bucket_ownership_controls" "artifacts" {
   bucket = aws_s3_bucket.artifacts.id
@@ -86,10 +96,6 @@ resource "aws_s3_bucket_ownership_controls" "artifacts" {
   rule {
     object_ownership = "BucketOwnerEnforced"
   }
-}
-
-resource "aws_s3_bucket" "artifacts" {
-  bucket = "${var.project}-artifacts-${random_id.suffix.hex}"
 }
 
 # Block all forms of public access
@@ -111,6 +117,27 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "artifacts" {
       sse_algorithm = "AES256"
     }
   }
+}
+
+# Enforce TLS-only access (defense-in-depth)
+resource "aws_s3_bucket_policy" "enforce_tls" {
+  bucket = aws_s3_bucket.artifacts.id
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Sid       = "DenyInsecureTransport",
+      Effect    = "Deny",
+      Principal = "*",
+      Action    = "s3:*",
+      Resource = [
+        aws_s3_bucket.artifacts.arn,
+        "${aws_s3_bucket.artifacts.arn}/*"
+      ],
+      Condition = {
+        Bool = { "aws:SecureTransport" = "false" }
+      }
+    }]
+  })
 }
 
 # Enable versioning for basic safety/rollback

@@ -7,83 +7,174 @@ from typing import Any, Dict, Tuple, Optional
 import requests
 
 
-# Helpers
+JSONDict = Dict[str, Any]
 
-def _safe_json_loads(text: str) -> Dict[str, Any]:
-    """parse JSON content, with a best-effort repair if providers add stray text.
 
-    Strategy:
+# ---------------------------- Helpers ----------------------------------------
+
+
+def _safe_json_loads(text: str) -> JSONDict:
+    """Parse JSON content, with best-effort repair if providers add stray text.
+
+    Strategy (conservative to avoid masking real errors):
       1) Try json.loads directly.
-      2) Fallback: trim to the outermost {...} block if present.
-
-   Keep this conservative to avoid hiding real errors.
+      2) Strip common code fences/backticks.
+      3) Trim to the outermost {...} block if present.
+      4) Fallback to {}.
     """
+    if isinstance(text, bytes):
+        try:
+            text = text.decode("utf-8", errors="ignore")
+        except Exception:
+            text = str(text)
+
+    t = text.strip()
+    # Remove common markdown fences if a model ignored "STRICT JSON ONLY"
+    if t.startswith("```"):
+        # Remove leading/trailing backticks without being too smart
+        t = t.strip("`").strip()
+
+    # Try as-is first
     try:
-        return json.loads(text)
+        return json.loads(t)
     except Exception:
         pass
 
-    # Best-effort: extract bracketed JSON
+    # Best-effort: extract bracketed JSON object
     try:
-        start = text.find("{")
-        end = text.rfind("}")
+        start = t.find("{")
+        end = t.rfind("}")
         if start != -1 and end != -1 and end > start:
-            return json.loads(text[start : end + 1])
+            return json.loads(t[start : end + 1])
     except Exception:
         pass
 
-    # Give the caller an empty dict; the analyzer will harden the result.
+    # Give the caller an empty dict; IncidentAnalyzer will harden result.
     return {}
 
 
 def _conf(text: str) -> float:
-    """compute a tiny pseudo-confidence heuristic based on content length.
+    """Compute a tiny pseudo-confidence heuristic based on content length.
 
-    This is demo-only and intentionally simple; real scoring would use
-    calibration metrics or provider-native scores.
+    Demo-only; real scoring should use provider-native scores or calibration.
     """
     n = max(0, min(1, 0.6 + (len(text) % 17) / 100.0))
     return round(n, 2)
 
 
-# Provider base
+def _extract_openai_content(resp_json: JSONDict) -> str:
+    """Normalize OpenAI Responses/Chat Completions shapes to a single text."""
+    # Responses API
+    if "output_text" in resp_json:
+        return resp_json.get("output_text", "") or ""
+    # Chat Completions API
+    try:
+        return (
+            resp_json.get("choices", [{}])[0].get("message", {}).get("content", "")
+            or ""
+        )
+    except Exception:
+        return ""
+
+
+def _extract_openai_usage(resp_json: JSONDict) -> JSONDict:
+    """Extract token usage if available."""
+    usage = resp_json.get("usage", {}) or {}
+    # Standard fields: prompt_tokens, completion_tokens, total_tokens
+    out: JSONDict = {}
+    if isinstance(usage, dict):
+        if (
+            "prompt_tokens" in usage
+            or "completion_tokens" in usage
+            or "total_tokens" in usage
+        ):
+            out = {
+                "in": usage.get("prompt_tokens"),
+                "out": usage.get("completion_tokens"),
+                "total": usage.get("total_tokens"),
+            }
+    return out
+
+
+def _extract_anthropic_content(resp_json: JSONDict) -> str:
+    """Normalize Anthropic Messages API content list -> text."""
+    try:
+        blocks = resp_json.get("content", [])
+        if blocks and isinstance(blocks, list):
+            # Take first text block
+            blk = blocks[0]
+            if isinstance(blk, dict):
+                # Newer SDKs: {"type": "text", "text": "..."}
+                if "text" in blk:
+                    return blk["text"] or ""
+                # Older: same
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_anthropic_usage(resp_json: JSONDict) -> JSONDict:
+    """Extract Anthropic token usage if available."""
+    usage = resp_json.get("usage", {}) or {}
+    if isinstance(usage, dict):
+        return {
+            "in": usage.get("input_tokens"),
+            "out": usage.get("output_tokens"),
+            "total": (
+                (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+            )
+            if usage
+            else None,
+        }
+    return {}
+
+
+# ---------------------------- Provider base ----------------------------------
+
 
 class BaseProvider:
-    """am a minimal interface that concrete providers implement."""
+    """Minimal interface that concrete providers implement."""
 
     def name(self) -> str:
         return "base"
 
     def generate_json(
         self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    ) -> Tuple[JSONDict, JSONDict]:
         """Return (structured_json, info_map)."""
         raise NotImplementedError
 
 
-# OpenAI
+# ---------------------------- OpenAI -----------------------------------------
+
 
 class OpenAIProvider(BaseProvider):
-    """call OpenAI (Chat Completions or Responses API) and request JSON output."""
+    """Call OpenAI (Chat Completions or Responses API) and request JSON output."""
 
     def __init__(self) -> None:
         self.key = os.getenv("OPENAI_API_KEY")
         self.model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.base = os.getenv("OPENAI_API_BASE", "https://api.openai.com")
-        self.path = os.getenv("OPENAI_PATH", "/v1/chat/completions")  # or "/v1/responses"
+        self.path = os.getenv(
+            "OPENAI_PATH", "/v1/chat/completions"
+        )  # or "/v1/responses"
 
     def name(self) -> str:
         return "openai"
 
     def generate_json(
         self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    ) -> Tuple[JSONDict, JSONDict]:
         if not self.key:
             raise RuntimeError("OPENAI_API_KEY not set")
-        headers = {"Authorization": f"Bearer {self.key}"}
+
+        headers = {
+            "Authorization": f"Bearer {self.key}",
+            "Content-Type": "application/json",
+        }
         timeout = int(os.getenv("TIMEOUT_SECONDS", "20"))
 
-        # Support both Chat Completions and Responses API; prefer JSON mode.
+        # Support both Chat Completions and Responses API; prefer JSON mode where supported.
         if self.path.endswith("/responses"):
             body = {
                 "model": self.model,
@@ -112,19 +203,22 @@ class OpenAIProvider(BaseProvider):
         r.raise_for_status()
         j = r.json()
 
-        if self.path.endswith("/responses"):
-            content = j.get("output_text", "")
-        else:
-            content = j.get("choices", [{}])[0].get("message", {}).get("content", "")
-
+        content = _extract_openai_content(j)
         data = _safe_json_loads(content)
-        return data, {"openai": {"confidence": _conf(content)}}
+
+        info: JSONDict = {"openai": {"confidence": _conf(content)}}
+        usage = _extract_openai_usage(j)
+        if usage:
+            info["openai"]["tokens"] = usage  # type: ignore[index]
+
+        return data, info
 
 
-# Anthropic
+# ---------------------------- Anthropic --------------------------------------
+
 
 class AnthropicProvider(BaseProvider):
-    """call Anthropic (Messages API) and request JSON output."""
+    """Call Anthropic (Messages API) and request JSON output."""
 
     def __init__(self) -> None:
         self.key = os.getenv("ANTHROPIC_API_KEY")
@@ -138,13 +232,14 @@ class AnthropicProvider(BaseProvider):
 
     def generate_json(
         self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    ) -> Tuple[JSONDict, JSONDict]:
         if not self.key:
             raise RuntimeError("ANTHROPIC_API_KEY not set")
 
         headers = {
             "x-api-key": self.key,
             "anthropic-version": self.ver,
+            "Content-Type": "application/json",
         }
         body = {
             "model": self.model,
@@ -156,32 +251,39 @@ class AnthropicProvider(BaseProvider):
         }
 
         url = f"{self.base}{self.path}"
-        r = requests.post(url, headers=headers, json=body, timeout=int(os.getenv("TIMEOUT_SECONDS", "20")))
+        r = requests.post(
+            url,
+            headers=headers,
+            json=body,
+            timeout=int(os.getenv("TIMEOUT_SECONDS", "20")),
+        )
         r.raise_for_status()
         jr = r.json()
-        content = ""
-        try:
-            # Anthropic returns a list of content blocks; Pull the first text block.
-            content = jr["content"][0]["text"]
-        except Exception:
-            content = ""
 
+        content = _extract_anthropic_content(jr)
         data = _safe_json_loads(content)
-        return data, {"anthropic": {"confidence": _conf(content)}}
+
+        info: JSONDict = {"anthropic": {"confidence": _conf(content)}}
+        usage = _extract_anthropic_usage(jr)
+        if usage:
+            info["anthropic"]["tokens"] = usage  # type: ignore[index]
+
+        return data, info
 
 
-# Mock
+# ---------------------------- Mock -------------------------------------------
+
 
 class MockProvider(BaseProvider):
-    """return a deterministic, representative JSON payload for offline mode."""
+    """Return a deterministic, representative JSON payload for offline mode."""
 
     def name(self) -> str:
         return "mock"
 
     def generate_json(
         self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        data = {
+    ) -> Tuple[JSONDict, JSONDict]:
+        data: JSONDict = {
             "summary": "Spike in error rate for payments-service after deploy v1.42; DB connection pool saturation suspected.",
             "incidents": [
                 {
@@ -189,21 +291,35 @@ class MockProvider(BaseProvider):
                     "service": "payments-service",
                     "severity": "SEV2",
                     "likely_cause": "Deploy v1.42 increased DB connections; exceeded pool.",
-                    "evidence": ["[ERROR] timeout to db01", "deploy v1.42 at 2025-10-14T09:40Z"],
+                    "evidence": [
+                        "[ERROR] timeout to db01",
+                        "deploy v1.42 at 2025-10-14T09:40Z",
+                    ],
                     "confidence": 0.74,
-                    "suggested_actions": ["Rollback to v1.41", "Increase pool temporarily", "Investigate slow queries"],
+                    "suggested_actions": [
+                        "Rollback to v1.41",
+                        "Increase pool temporarily",
+                        "Investigate slow queries",
+                    ],
                 }
             ],
             "impacted_services": ["payments-service"],
-            "next_steps": ["Rollback and monitor error rate", "Add circuit breaker on DB calls"],
+            # Strings are allowed; the analyzer hardens/normalizes and prioritizes if dicts are provided.
+            "next_steps": [
+                "Rollback and monitor error rate",
+                "Add circuit breaker on DB calls",
+            ],
         }
         return data, {"mock": {"confidence": 0.7}}
 
+    # End MockProvider
 
-# Both / Auto compare
+
+# ---------------------------- Both / Auto compare ----------------------------
+
 
 class BothProvider(BaseProvider):
-    """call multiple providers, compare results, and choose/merge conservatively."""
+    """Call multiple providers, compare results, and choose/merge conservatively."""
 
     def __init__(self, have_openai: bool, have_anthropic: bool) -> None:
         self.o = OpenAIProvider() if have_openai else None
@@ -215,28 +331,32 @@ class BothProvider(BaseProvider):
 
     def _call(
         self, p: BaseProvider, sp: str, up: str, t: float, mx: int
-    ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    ) -> Tuple[Optional[JSONDict], JSONDict]:
         try:
             return p.generate_json(sp, up, t, mx)
         except Exception as e:
-            # Capture errors for comparison map; the analyzer will still harden output.
+            # Capture errors for comparison map; analyzer will still harden output.
             return None, {"error": str(e)}
 
     def generate_json(
         self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        results: Dict[str, Dict[str, Any]] = {}
-        compare: Dict[str, Any] = {}
+    ) -> Tuple[JSONDict, JSONDict]:
+        results: Dict[str, JSONDict] = {}
+        compare: JSONDict = {}
 
         if self.o:
-            oj, oinfo = self._call(self.o, system_prompt, user_prompt, temperature, max_tokens)
+            oj, oinfo = self._call(
+                self.o, system_prompt, user_prompt, temperature, max_tokens
+            )
             if oj:
                 results["openai"] = oj
             if isinstance(oinfo, dict):
                 compare["openai"] = oinfo.get("openai", oinfo)
 
         if self.a:
-            aj, ainfo = self._call(self.a, system_prompt, user_prompt, temperature, max_tokens)
+            aj, ainfo = self._call(
+                self.a, system_prompt, user_prompt, temperature, max_tokens
+            )
             if aj:
                 results["anthropic"] = aj
             if isinstance(ainfo, dict):
@@ -244,35 +364,55 @@ class BothProvider(BaseProvider):
 
         if not results:
             # Fall back to deterministic mock if nothing succeeded.
-            mj, minfo = self.m.generate_json(system_prompt, user_prompt, temperature, max_tokens)
-            pc = {"mock": minfo.get("mock", {}), "final_choice": "mock", "notes": "fallback to mock"}
-            return mj, pc
+            mj, minfo = self.m.generate_json(
+                system_prompt, user_prompt, temperature, max_tokens
+            )
+            pc = {
+                "mock": minfo.get("mock", {}),
+                "final_choice": "mock",
+                "notes": "fallback to mock",
+            }
+            # Ensure provider_compare is present in final for downstream report expectations.
+            final = dict(mj)
+            final["provider_compare"] = pc
+            return final, pc
 
-        def _summ(o: Dict[str, Any]) -> str:
-            return o.get("summary", "")
+        def _summ(o: JSONDict) -> str:
+            return o.get("summary", "") or ""
 
         diffs = []
-        if "openai" in results and "anthropic" in results and _summ(results["openai"]) != _summ(results["anthropic"]):
+        if (
+            "openai" in results
+            and "anthropic" in results
+            and _summ(results["openai"]) != _summ(results["anthropic"])
+        ):
             diffs.append("summary differs")
 
-        oconf = compare.get("openai", {}).get("confidence", 0.0)
-        aconf = compare.get("anthropic", {}).get("confidence", 0.0)
+        oconf = (
+            compare.get("openai", {}).get("confidence", 0.0)
+            if isinstance(compare.get("openai"), dict)
+            else 0.0
+        )
+        aconf = (
+            compare.get("anthropic", {}).get("confidence", 0.0)
+            if isinstance(compare.get("anthropic"), dict)
+            else 0.0
+        )
         choice = "openai" if oconf >= aconf else "anthropic"
         final = results.get(choice)
 
         # If confidences are similar, merge conservatively where it helps.
-        if abs(oconf - aconf) < 0.05 and "openai" in results and "anthropic" in results:
-            merged = dict(final or {})
+        if (
+            abs(float(oconf) - float(aconf)) < 0.05
+            and "openai" in results
+            and "anthropic" in results
+        ):
             try:
-                inc_o = results["openai"].get("incidents", [])
-                inc_a = results["anthropic"].get("incidents", [])
-                merged["incidents"] = inc_o if len(inc_o) >= len(inc_a) else inc_a
-                merged["impacted_services"] = list(
-                    {
-                        *results["openai"].get("impacted_services", []),
-                        *results["anthropic"].get("impacted_services", []),
-                    }
-                )
+                # Order-preserving de-duplication (deterministic):
+                merged = dict(results["openai"])
+                imp_o = results.get("openai", {}).get("impacted_services") or []
+                imp_a = results.get("anthropic", {}).get("impacted_services") or []
+                merged["impacted_services"] = list(dict.fromkeys([*imp_o, *imp_a]))
                 final = merged
                 choice = "merged"
             except Exception:
@@ -286,11 +426,13 @@ class BothProvider(BaseProvider):
             "diffs": diffs,
         }
         final = dict(final) if isinstance(final, dict) else {}
+        # Ensure provider_compare is present in the model output for downstream report generation/tests.
         final["provider_compare"] = pc
         return final, pc
 
 
-# Factory
+# ---------------------------- Factory ----------------------------------------
+
 
 def make_provider(pref: str) -> BaseProvider:
     """Return a provider based on preference and available credentials.
@@ -303,7 +445,11 @@ def make_provider(pref: str) -> BaseProvider:
     have_a = bool(os.getenv("ANTHROPIC_API_KEY"))
 
     if pref in ("openai", "anthropic", "mock"):
-        return {"openai": OpenAIProvider, "anthropic": AnthropicProvider, "mock": MockProvider}[pref]()
+        return {
+            "openai": OpenAIProvider,
+            "anthropic": AnthropicProvider,
+            "mock": MockProvider,
+        }[pref]()
 
     if pref in ("both", "auto"):
         return BothProvider(have_o, have_a) if (have_o or have_a) else MockProvider()

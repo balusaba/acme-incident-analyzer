@@ -1,4 +1,15 @@
-[lint]
-select = ["E","F","I","B","UP"]
-ignore = ["E501"]
+# Ruff configuration for lint-only use (we don't run ruff fmt yet)
 target-version = "py311"
+src = ["src", "tests"]
+
+[lint]
+select = ["E", "F", "I", "B", "UP"]  # pycodestyle, pyflakes, isort, flake-bugbear, pyupgrade
+ignore = ["E501"]                    # long lines tolerated (docs, tests)
+fixable = ["I"]                      # allow import re-ordering if --fix is requested
+unfixable = []
+
+[lint.isort]
+known-first-party = ["src"]
+
+[format]
+# Keep default formatting off in CI; add later if you adopt `ruff format`.

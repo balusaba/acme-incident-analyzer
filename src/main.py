@@ -6,17 +6,21 @@ import sys
 import time
 import pathlib
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Iterable, List, Optional
+from typing import Dict, Any, Iterable, List, Optional, Tuple
 
 from src.ingestion.file_adapter import FileAdapter
 from src.ingestion.splunk_adapter import SplunkAdapter
 from src.ingestion.k8s_adapter import K8sAdapter
-from src.analysis.incident_analyzer import IncidentAnalyzer, _parse_time  # _parse_time used for windowing
+from src.analysis.incident_analyzer import (
+    IncidentAnalyzer,
+    _parse_time,
+)  # _parse_time used for windowing
 from src.llm.providers import make_provider
 from src.report.report import write_reports
 
 
 # ----------------------------- CLI -------------------------------------------
+
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for the analyzer."""
@@ -25,26 +29,45 @@ def parse_args() -> argparse.Namespace:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    a = sub.add_parser("analyze", help="Run analysis over inputs and write reports to --outdir")
-    a.add_argument("--inputs", default="data/", help="Path to a file or directory with signals (default: data/)")
-    a.add_argument("--outdir", default="out/", help="Output directory for reports (default: out/)")
+    a = sub.add_parser(
+        "analyze", help="Run analysis over inputs and write reports to --outdir"
+    )
+    a.add_argument(
+        "--inputs",
+        default="data/",
+        help="Path to a file or directory with signals (default: data/)",
+    )
+    a.add_argument(
+        "--outdir", default="out/", help="Output directory for reports (default: out/)"
+    )
     a.add_argument(
         "--provider",
         default=os.getenv("PROVIDER", "auto"),
         help="Provider selection: mock|openai|anthropic|both|auto (default: env PROVIDER or 'auto')",
     )
-    a.add_argument("--window-minutes", type=int, default=30, help="Correlation window in minutes (default: 30)")
+    a.add_argument(
+        "--window-minutes",
+        type=int,
+        default=30,
+        help="Correlation window in minutes (default: 30)",
+    )
     a.add_argument("--splunk-url", help="Splunk base URL (optional)")
-    a.add_argument("--splunk-token", help="Splunk token (env var recommended; will not be printed)")
+    a.add_argument(
+        "--splunk-token", help="Splunk token (env var recommended; will not be printed)"
+    )
     a.add_argument("--splunk-query", help="Splunk search query (optional)")
     a.add_argument("--k8s-metrics-url", help="K8s metrics URL (optional)")
-    a.add_argument("--k8s-bearer", help="K8s bearer token (env var recommended; will not be printed)")
+    a.add_argument(
+        "--k8s-bearer",
+        help="K8s bearer token (env var recommended; will not be printed)",
+    )
     return p.parse_args()
 
 
 # ----------------------------- helpers ---------------------------------------
 
-def ensure_dir(path: str) -> None:
+
+def ensure_dir(path: str | pathlib.Path) -> None:
     """Create the output directory if it does not exist (idempotent)."""
     pathlib.Path(path).mkdir(parents=True, exist_ok=True)
 
@@ -68,7 +91,7 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _derive_time_bounds(data: Dict[str, Any], window_min: int) -> tuple[str, str]:
+def _derive_time_bounds(data: Dict[str, Any], window_min: int) -> Tuple[str, str]:
     """
     Derive earliest/latest ISO strings for Splunk queries using the data window or 'now'.
     This is best-effort; safe for demos.
@@ -83,8 +106,10 @@ def _derive_time_bounds(data: Dict[str, Any], window_min: int) -> tuple[str, str
                 try:
                     all_ts.append(_parse_time(ts))
                 except Exception:
+                    # Skip unparseable timestamps; keep best-effort behavior.
                     pass
 
+    # NOTE: all first-party data files use "timestamp"/"started_at"/"ended_at"
     take_ts(data.get("incidents") or [], "timestamp")
     take_ts(data.get("deploys") or [], "started_at")
     take_ts(data.get("deploys") or [], "ended_at")
@@ -100,9 +125,13 @@ def _derive_time_bounds(data: Dict[str, Any], window_min: int) -> tuple[str, str
     return _iso(earliest), _iso(latest)
 
 
-def _safe_bool_env(name: str, default: str = "") -> Optional[str]:
-    v = os.getenv(name, default)
-    return v if v else None
+def _get_env_float(name: str, default: float) -> float:
+    """Read an env var as float with a safe default."""
+    try:
+        v = os.getenv(name, "")
+        return float(v) if v else default
+    except Exception:
+        return default
 
 
 def _env_snapshot() -> Dict[str, Any]:
@@ -123,6 +152,7 @@ def _env_snapshot() -> Dict[str, Any]:
 
 
 # ----------------------------- main ------------------------------------------
+
 
 def main() -> int:
     """CLI main. Returns an exit code."""
@@ -145,20 +175,25 @@ def main() -> int:
             spl = SplunkAdapter(
                 base_url=args.splunk_url,
                 token=args.splunk_token,
-                timeout=float(_safe_bool_env("TIMEOUT_SECONDS") or 10),
+                timeout=_get_env_float("TIMEOUT_SECONDS", 10.0),
                 verify=True,  # strict TLS by default
             )
             # Prefer typed method if present; else try a generic 'search'
             earliest, latest = _derive_time_bounds(data, args.window_minutes)
             try:
                 # Our hardened adapter
-                events = spl.search_events(query=args.splunk_query, earliest=earliest, latest=latest, limit=200)
+                events = spl.search_events(
+                    query=args.splunk_query, earliest=earliest, latest=latest, limit=200
+                )
                 # Normalize: append to incidents (best-effort demo mapping)
                 if isinstance(events, list):
                     _merge_canonical(data, {"incidents": events})
                     print(f"[info] splunk: merged {len(events)} events into incidents")
                 else:
-                    print("[warn] splunk: search_events returned non-list; skipping merge", file=sys.stderr)
+                    print(
+                        "[warn] splunk: search_events returned non-list; skipping merge",
+                        file=sys.stderr,
+                    )
             except AttributeError:
                 # Fallback to older/original adapter shape if present
                 if hasattr(spl, "search"):
@@ -167,9 +202,15 @@ def main() -> int:
                         _merge_canonical(data, res)
                         print(f"[info] splunk: merged {_counts(res)}")
                     else:
-                        print("[warn] splunk.search did not return canonical dict; skipping merge", file=sys.stderr)
+                        print(
+                            "[warn] splunk.search did not return canonical dict; skipping merge",
+                            file=sys.stderr,
+                        )
                 else:
-                    print("[warn] splunk adapter has no supported search method; skipping", file=sys.stderr)
+                    print(
+                        "[warn] splunk adapter has no supported search method; skipping",
+                        file=sys.stderr,
+                    )
         except Exception as e:
             print(f"[warn] splunk adapter failed: {e}", file=sys.stderr)
 
@@ -179,7 +220,7 @@ def main() -> int:
             k8s = K8sAdapter(
                 base_url=args.k8s_metrics_url,
                 bearer=args.k8s_bearer,
-                timeout=float(_safe_bool_env("TIMEOUT_SECONDS") or 10),
+                timeout=_get_env_float("TIMEOUT_SECONDS", 10.0),
                 verify=True,  # strict TLS by default
             )
             # Prefer hardened method
@@ -195,19 +236,37 @@ def main() -> int:
                     metrics = k8s.node_metrics()
                     # Best-effort: if we get a dict/list, stash under metrics
                     if isinstance(metrics, (list, dict)):
-                        _merge_canonical(data, {"metrics": [metrics] if isinstance(metrics, dict) else metrics})
-                        print(f"[info] k8s: merged node metrics ({len(metrics) if isinstance(metrics, list) else 1})")
+                        _merge_canonical(
+                            data,
+                            {
+                                "metrics": [metrics]
+                                if isinstance(metrics, dict)
+                                else metrics
+                            },
+                        )
+                        n = len(metrics) if isinstance(metrics, list) else 1
+                        print(f"[info] k8s: merged node metrics ({n})")
                         merged = True
                 if not merged:
-                    print("[warn] k8s adapter returned unsupported shape; skipping merge", file=sys.stderr)
+                    print(
+                        "[warn] k8s adapter returned unsupported shape; skipping merge",
+                        file=sys.stderr,
+                    )
             except AttributeError:
-                print("[warn] k8s adapter has no supported method; skipping", file=sys.stderr)
+                print(
+                    "[warn] k8s adapter has no supported method; skipping",
+                    file=sys.stderr,
+                )
         except Exception as e:
             print(f"[warn] k8s adapter failed: {e}", file=sys.stderr)
 
     # Provider selection (auto chooses live providers when keys exist; else mock).
     provider = make_provider(args.provider)
-    print(f"[info] provider: {provider.name()} (window={args.window_minutes}m)")
+    try:
+        pname = provider.name()
+    except Exception:
+        pname = "unknown"
+    print(f"[info] provider: {pname} (window={args.window_minutes}m)")
 
     # Analyze
     analyzer = IncidentAnalyzer(

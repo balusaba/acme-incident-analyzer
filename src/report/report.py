@@ -1,9 +1,20 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any, Dict, Iterable
+"""
+Report writer for the incident analyzer.
 
+Emits three artifacts:
+  - out/report.json  : raw model output (strict JSON contract)
+  - out/report.md    : human-friendly summary with prioritized actions
+  - out/audit.json   : audit metadata with sensitive env keys redacted
+"""
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, Tuple
+
+# Explicit sensitive keys plus pattern-based fallback for safety.
 SENSITIVE_KEYS = {
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -11,12 +22,19 @@ SENSITIVE_KEYS = {
     "K8S_BEARER",
     "K8S_TOKEN",
 }
+# Any env var whose name contains these substrings (case-insensitive) will be redacted.
+_REDACT_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 
 def _redact_env(env_like: Dict[str, Any]) -> Dict[str, Any]:
+    """Redact sensitive env values; conservative default."""
     out: Dict[str, Any] = {}
     for k, v in env_like.items():
-        out[k] = "***" if k in SENSITIVE_KEYS else v
+        ku = k.upper()
+        if k in SENSITIVE_KEYS or any(p in ku for p in _REDACT_SUBSTRINGS):
+            out[k] = "***"
+        else:
+            out[k] = v
     return out
 
 
@@ -28,7 +46,41 @@ def _md_list(items: Iterable[str]) -> str:
     return "\n".join(f"- {i}" for i in items)
 
 
-def write_reports(result: Dict[str, Any], audit: Dict[str, Any], outdir: str | Path) -> None:
+def _fmt_provider(prov: Dict[str, Any]) -> Tuple[str, str]:
+    """
+    Normalize provider_compare into (label, details).
+    Supports both simple {"provider","notes"} and richer compare maps with confidences/diffs.
+    """
+    if not isinstance(prov, dict):
+        return "unknown", ""
+
+    # Simple shape (e.g., MockProvider)
+    if "provider" in prov:
+        return str(prov.get("provider", "unknown")), str(prov.get("notes", "")).strip()
+
+    # Rich compare shape (BothProvider)
+    choice = str(prov.get("final_choice", "unknown"))
+    details: list[str] = []
+    oc = prov.get("openai", {}).get("confidence", None)
+    ac = prov.get("anthropic", {}).get("confidence", None)
+    diffs = prov.get("diffs", None)
+
+    if oc is not None:
+        details.append(f"openai.conf={oc}")
+    if ac is not None:
+        details.append(f"anthropic.conf={ac}")
+    if diffs:
+        try:
+            details.append(f"diffs: {', '.join(map(str, diffs))}")
+        except Exception:
+            pass
+
+    return choice, " | ".join(details)
+
+
+def write_reports(
+    result: Dict[str, Any], audit: Dict[str, Any], outdir: str | Path
+) -> None:
     """
     Writes:
       - out/report.json (model output)
@@ -51,30 +103,41 @@ def write_reports(result: Dict[str, Any], audit: Dict[str, Any], outdir: str | P
         json.dump(audit, f, indent=2, ensure_ascii=False)
 
     # --- Markdown summary ---
-    summary = result.get("summary", "")
-    incidents = [str(x) for x in result.get("incidents", [])]
-    services = [str(x) for x in result.get("impacted_services", [])]
-    steps = result.get("next_steps", [])
+    summary = str(result.get("summary", "") or "")
+    incidents_raw = result.get("incidents", []) or []
+    services_raw = result.get("impacted_services", []) or []
+    steps_raw = result.get("next_steps", []) or []
     prov = result.get("provider_compare", {}) or {}
-    prov_name = prov.get("provider", "unknown")
-    prov_notes = prov.get("notes", "")
 
-    steps_md = ""
-    if isinstance(steps, list):
-        parts = []
-        for s in steps:
-            if not isinstance(s, dict):
-                continue
-            action = s.get("action", "")
-            impact = s.get("impact", "")
-            conf = s.get("confidence", "")
-            parts.append(f"- **{action}** (impact: {impact}, confidence: {conf})")
-        steps_md = "\n".join(parts)
+    incidents = [str(x) for x in incidents_raw]
+    services = [str(x) for x in services_raw]
+
+    # Provider block normalization
+    prov_name, prov_details = _fmt_provider(prov if isinstance(prov, dict) else {})
+
+    # Steps block normalization; support both dict steps and (legacy) string steps
+    steps_lines: list[str] = []
+    if isinstance(steps_raw, list):
+        for s in steps_raw:
+            if isinstance(s, dict):
+                action = s.get("action", "")
+                impact = s.get("impact", "")
+                conf = s.get("confidence", "")
+                steps_lines.append(
+                    f"- **{action}** (impact: {impact}, confidence: {conf})"
+                )
+            elif isinstance(s, str):
+                steps_lines.append(f"- **{s}**")
+    steps_md = "\n".join(steps_lines)
+
+    generated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     md = f"""# Incident Analysis Report
 
+**Generated At (UTC):** {generated_at}
+
 **Summary**
-{summary}
+{summary if summary else "N/A"}
 
 **Impacted Services**
 {_md_list(services) if services else "N/A"}
@@ -87,7 +150,7 @@ def write_reports(result: Dict[str, Any], audit: Dict[str, Any], outdir: str | P
 
 **Provider**
 - {prov_name}
-{f"  \n{prov_notes}" if prov_notes else ""}
+{("  " + chr(10) + prov_details) if prov_details else ""}
 
 """
     with (out / "report.md").open("w", encoding="utf-8") as f:
