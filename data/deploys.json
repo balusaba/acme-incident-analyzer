@@ -1,0 +1,24 @@
+[
+  {
+    "service": "payments-service",
+    "version": "v1.42",
+    "ts": "2025-10-14T09:40:00Z",
+    "env": "prod",
+    "region": "us-east-1",
+    "build_id": "jenkins-1842",
+    "commit_sha": "9b2f5c1",
+    "deployer": "gha:release-2025-10-14",
+    "strategy": "rolling"
+  },
+  {
+    "service": "checkout-service",
+    "version": "v2.9",
+    "ts": "2025-10-14T07:05:00Z",
+    "env": "prod",
+    "region": "us-east-1",
+    "build_id": "jenkins-1810",
+    "commit_sha": "a41d77e",
+    "deployer": "gha:release-2025-10-14",
+    "strategy": "rolling"
+  }
+]

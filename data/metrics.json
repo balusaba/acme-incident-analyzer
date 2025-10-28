@@ -1,0 +1,28 @@
+[
+  {
+    "service": "payments-service",
+    "metric": "error_rate",
+    "value": 3.2,
+    "unit": "percent",
+    "spike": true,
+    "threshold": 1.0,
+    "direction": "up",
+    "window": "5m",
+    "source": "prometheus",
+    "ts": "2025-10-14T09:42:10Z",
+    "labels": { "namespace": "prod-payments", "pod": "payments-7fcb9b6c9b-5mvwq" }
+  },
+  {
+    "service": "checkout-service",
+    "metric": "latency_p95",
+    "value": 380,
+    "unit": "ms",
+    "spike": false,
+    "threshold": 500,
+    "direction": "down",
+    "window": "5m",
+    "source": "prometheus",
+    "ts": "2025-10-14T09:40:00Z",
+    "labels": { "namespace": "prod-checkout", "pod": "checkout-5f48ddc8d7-gqk7k" }
+  }
+]
