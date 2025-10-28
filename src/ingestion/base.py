@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 import time
 from dataclasses import dataclass
-from typing import Any, Mapping, MutableMapping, Optional
+from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Protocol
 
 import requests
 
@@ -16,8 +16,19 @@ class HttpConfig:
 
     timeout: float = 10.0  # seconds
     verify: Optional[bool] = True  # None -> defaults to True
-    retries: int = 3  # total attempts (min 1 enforced in client)
+    retries: int = 3  # total attempts
     backoff: float = 0.5  # base backoff for exponential retry
+
+
+class BaseAdapter(Protocol):
+    """Minimal contract for ingestion adapters."""
+
+    def load_all(self) -> Dict[str, List[Any]]:
+        """
+        Return the canonical shape:
+          {"incidents": [...], "deploys": [...], "metrics": [...]}
+        """
+        ...
 
 
 def _merge_headers(h: Optional[Mapping[str, str]]) -> MutableMapping[str, str]:
@@ -37,19 +48,12 @@ def get_with_retry(
     """
     GET with exponential backoff, TLS verify on by default, and status checks.
     No external libs required.
-
-    Retries:
-      - Retries on any requests.RequestException (timeouts, connection errors,
-        and non-2xx HTTP responses via raise_for_status()).
-      - Enforces a minimum of 1 attempt even if cfg.retries <= 0.
-      - Backoff: cfg.backoff * (2**attempt) + small jitter
     """
     cfg = cfg or HttpConfig()
     verify = True if cfg.verify is None else cfg.verify
-    attempts = max(1, int(cfg.retries))
 
     last_exc: Optional[BaseException] = None
-    for attempt in range(attempts):
+    for attempt in range(cfg.retries):
         try:
             resp = requests.get(
                 url,
@@ -62,12 +66,10 @@ def get_with_retry(
             return resp
         except requests.RequestException as e:
             last_exc = e
-            # On final attempt, re-raise
-            if attempt == attempts - 1:
+            if attempt == cfg.retries - 1:
                 raise
-            # Jittered exponential backoff before next attempt
-            sleep_s = cfg.backoff * (2**attempt) + random.uniform(0, cfg.backoff / 5.0)
+            # jittered exponential backoff
+            sleep_s = cfg.backoff * (2**attempt) + random.uniform(0, cfg.backoff / 5)
             time.sleep(sleep_s)
-
-    # Defensive: should never hit this due to the return/raise paths above.
+    # Should never get here
     raise RuntimeError(f"get_with_retry exhausted retries for {url}") from last_exc

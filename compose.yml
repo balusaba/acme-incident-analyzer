@@ -1,0 +1,73 @@
+services:
+  mocks:
+    build:
+      context: .
+      dockerfile: mock_services/Dockerfile
+    container_name: kubiya-mocks
+    ports:
+      - "8000:8000"
+    environment:
+      EVENT_RATE_PER_SEC: "12"
+      MAX_EVENTS: "20000"
+      SERVICES: "payments-service,checkout-service,fraud-service"
+      REGION: "us-east-1"
+      ENV: "prod"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:8000/ready?min_events=200' | grep -q '\"ready\":true'"]
+      interval: 2s
+      timeout: 1s
+      retries: 60
+    restart: unless-stopped
+
+  analyzer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kubiya-analyzer
+    depends_on:
+      mocks:
+        condition: service_healthy
+    environment:
+      PROVIDER: "mock"         # or "auto"/"both"
+      TIMEOUT_SECONDS: "10"
+      TEMPERATURE: "0.2"
+      MAX_TOKENS: "800"
+      SPLUNK_URL: "http://mocks:8000"
+      SPLUNK_TOKEN: "dev-token"
+      K8S_METRICS_URL: "http://mocks:8000"
+      K8S_BEARER: "dev-token"
+      HIST_KEEP: "60"          # retain last N runs
+      WINDOW_MINUTES: "30"
+    volumes:
+      - ./out:/app/out
+    entrypoint: []              # override image entrypoint
+    command:
+      - /bin/sh
+      - -lc
+      - |
+          set -e
+          echo "[start] analyzer loop (every 20s) with historical runs + retention"
+          mkdir -p /tmp/empty
+          while true; do
+            RUN_ID="$$(date -u +%Y%m%dT%H%M%SZ)"
+            OUTDIR="out/run-$${RUN_ID}"
+            mkdir -p "$${OUTDIR}"
+            echo "[run] $${RUN_ID}"
+            python -m src.main analyze \
+              --inputs /tmp/empty \
+              --outdir "$${OUTDIR}" \
+              --provider "$${PROVIDER:-mock}" \
+              --window-minutes "$${WINDOW_MINUTES:-30}" \
+              --splunk-url "$${SPLUNK_URL}" \
+              --splunk-token "$${SPLUNK_TOKEN}" \
+              --splunk-query "search error OR timeout OR 5xx OR spike" \
+              --k8s-metrics-url "$${K8S_METRICS_URL}" \
+              --k8s-bearer "$${K8S_BEARER}" || true
+            # keep a convenient 'latest' pointer
+            ln -sfn "$${OUTDIR}" out/latest
+            # retention by count (mtime desc)
+            KEEP="$${HIST_KEEP:-60}"
+            ls -1dt out/run-* 2>/dev/null | awk -v k="$${KEEP}" 'NR>k{print}' | xargs -r rm -rf --
+            sleep 20
+          done
+    restart: unless-stopped
